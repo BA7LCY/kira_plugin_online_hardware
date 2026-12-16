@@ -1,0 +1,24 @@
+{
+  "plugin_id": "kira_plugin_online_hardware",
+  "display_name": "在线硬件查询",
+  "version": "1.0.0",
+  "author": "BA7LCY",
+  "license": "AGPL-3.0",
+  "icon": "icon.png",
+  "description": "KiraAI 原生在线硬件查询工具，支持品牌质保查询、NAND 颗粒解码和机械硬盘图片分析，全部能力由主模型按需调用。",
+  "repo": "https://github.com/BA7LCY/kira_plugin_online_hardware",
+  "core_version": ">=3.0.2",
+  "tags": [
+    "tools",
+    "hardware",
+    "warranty",
+    "nand",
+    "vision"
+  ],
+  "locales": {
+    "zh": {
+      "display_name": "在线硬件查询",
+      "description": "支持硬盘质保查询、NAND 物料识别和硬盘图片分析的 KiraAI 原生工具插件。"
+    }
+  }
+}

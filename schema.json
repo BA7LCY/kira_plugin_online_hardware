@@ -1,0 +1,109 @@
+{
+  "warranty_enabled": {
+    "type": "switch",
+    "name": "启用质保查询",
+    "default": true
+  },
+  "warranty_default_region": {
+    "type": "string",
+    "name": "默认地区",
+    "hint": "质保查询未指定地区时使用的地区代码",
+    "default": "CN",
+    "options": ["CN", "HK", "TW", "US"]
+  },
+  "warranty_cache_ttl_seconds": {
+    "type": "integer",
+    "name": "质保结果缓存时长（秒）",
+    "default": 604800
+  },
+  "warranty_timeout_seconds": {
+    "type": "integer",
+    "name": "官网请求超时（秒）",
+    "default": 15
+  },
+  "nand_enabled": {
+    "type": "switch",
+    "name": "启用 NAND 查询",
+    "default": true
+  },
+  "nand_api_base": {
+    "type": "string",
+    "name": "fdnext API 地址",
+    "hint": "留空使用官方云端",
+    "default": "https://fdnext.itxtech.org"
+  },
+  "nand_timeout_seconds": {
+    "type": "integer",
+    "name": "fdnext 请求超时（秒）",
+    "default": 15
+  },
+  "vision_enabled": {
+    "type": "switch",
+    "name": "启用图片识别",
+    "hint": "关闭后只能手动提供序列号或型号",
+    "default": true
+  },
+  "vision_model": {
+    "type": "model_select",
+    "model_type": "llm",
+    "name": "主视觉模型",
+    "hint": "留空使用 KiraAI 默认 VLM",
+    "default": ""
+  },
+  "vision_fallback_models": {
+    "type": "multi_select",
+    "source": "model",
+    "model_type": "llm",
+    "allow_custom": true,
+    "name": "备用视觉模型",
+    "hint": "按顺序尝试；留空时不额外 fallback",
+    "default": []
+  },
+  "vision_timeout_seconds": {
+    "type": "integer",
+    "name": "视觉请求超时（秒）",
+    "hint": "填 0 表示不设置插件侧超时",
+    "default": 60
+  },
+  "vision_image_prompt": {
+    "type": "textarea",
+    "name": "标签识别提示词",
+    "hint": "留空使用内置提示词",
+    "default": ""
+  },
+  "vision_nand_prompt": {
+    "type": "textarea",
+    "name": "NAND 识别提示词",
+    "hint": "留空使用内置提示词",
+    "default": ""
+  },
+  "inspect_enabled": {
+    "type": "switch",
+    "name": "启用硬盘图片分析",
+    "hint": "默认关闭；启用后需配置独立 API",
+    "default": false
+  },
+  "inspect_api_base": {
+    "type": "string",
+    "name": "硬盘分析 API 地址",
+    "hint": "完整 HTTPS 端点，以 /responses 或 /chat/completions 结尾",
+    "default": ""
+  },
+  "inspect_api_key": {
+    "type": "sensitive",
+    "name": "硬盘分析 API 密钥",
+    "default": ""
+  },
+  "inspect_model": {
+    "type": "string",
+    "name": "硬盘分析模型",
+    "hint": "填写支持图片与搜索的 Gemini 模型名",
+    "default": ""
+  },
+  "inspect_timeout_seconds": {
+    "type": "integer",
+    "name": "硬盘分析超时（秒）",
+    "hint": "后台分析超时，不会占用工具调用时间",
+    "default": 180
+  }
+}
