@@ -28,7 +28,6 @@ from .providers import build_nand_provider, build_providers
 from .providers.nand import NandProvider
 from .vision_client import VisionClient, VisionProviderError, normalize_model_refs
 
-
 REGION_ALIASES = {
     "中国": "CN",
     "大陆": "CN",
