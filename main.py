@@ -178,7 +178,7 @@ class OnlineHardwarePlugin(BasePlugin):
 
     # ------------------------------------------------------------------ hooks
 
-    @on.llm_request()
+    @on.llm_request(priority=-110)
     async def inject_capability_prompt(self, event, request, _tag_set=None, *_):
         """Tell the model which tools exist and inject async inspection results."""
         if self._has_hardware_tool(request):

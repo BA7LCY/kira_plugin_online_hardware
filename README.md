@@ -196,6 +196,10 @@ NAND 查询的类型不再靠正则猜字符串形态，而是由主模型根据
 
 ## 更新日志
 
+### 1.2.1
+
+- 修复主 AI 能力提示早于子代理工具过滤注入的问题：将 `llm_request` 钩子优先级调整为 `-110`，确保 `exclude_tools_from_main` 生效后不会再向主 AI 注入已移除的硬件工具提示。
+
 ### 1.2.0
 
 - 子代理硬盘图片分析改为轮询式异步：`hardware_disk_inspection` 立即返回 `job_id`，新增 `hardware_inspection_result(job_id, wait_seconds=0..30)`；子代理可以继续其他查询，最后取回报告。

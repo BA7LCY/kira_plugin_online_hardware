@@ -43,10 +43,20 @@ def _install_core_stubs() -> None:
     plugin_module.register = Register()
     plugin_module.logger = Logger()
     plugin_module.Priority = type("Priority", (), {"HIGH": 50})
-    plugin_module.on = types.SimpleNamespace(
-        after_xml_parse=lambda *args, **kwargs: (lambda func: func),
-        llm_request=lambda *args, **kwargs: (lambda func: func),
-    )
+    hook_priorities = []
+
+    class On:
+        @staticmethod
+        def after_xml_parse(*args, **kwargs):
+            return lambda func: func
+
+        @staticmethod
+        def llm_request(*args, **kwargs):
+            hook_priorities.append(kwargs.get("priority", 0))
+            return lambda func: func
+
+    plugin_module.on = On()
+    plugin_module.hook_priorities = hook_priorities
 
     chat_module = types.ModuleType("core.chat")
     chat_module.__path__ = []
@@ -744,6 +754,10 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
             await plugin.inject_capability_prompt(FakeEvent(), request)
 
             self.assertEqual(tools_prompt.content, "基础工具说明")
+
+    async def test_capability_prompt_hook_runs_after_tool_filtering(self):
+        core_plugin = sys.modules["core.plugin"]
+        self.assertEqual(core_plugin.hook_priorities, [-110])
 
     async def test_inspection_notification_prompt_is_injected_for_model(self):
         with self.temporary_directory() as directory:
