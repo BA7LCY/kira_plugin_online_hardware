@@ -1,7 +1,7 @@
 {
   "plugin_id": "kira_plugin_online_hardware",
   "display_name": "在线硬件查询",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "BA7LCY",
   "license": "AGPL-3.0",
   "icon": "icon.png",

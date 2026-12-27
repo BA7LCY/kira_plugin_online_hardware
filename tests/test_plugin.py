@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import shutil
 import sys
 import types
-import shutil
-import uuid
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -187,9 +188,9 @@ def _install_core_stubs() -> None:
 _install_core_stubs()
 
 from kira_plugin_online_hardware import main as plugin_main
+from kira_plugin_online_hardware.hardware_inspection import InspectionReport
 from kira_plugin_online_hardware.main import OnlineHardwarePlugin
 from kira_plugin_online_hardware.models import NandResult, WarrantyResult
-from kira_plugin_online_hardware.hardware_inspection import InspectionReport
 
 MessageChain = sys.modules["core.chat"].MessageChain
 Text = sys.modules["core.chat.message_elements"].Text
@@ -354,6 +355,13 @@ class FakeImage:
         return "[image omitted]"
 
 
+def job_id_from_result(result: str) -> str:
+    match = re.search(r"job_id=(inspect_[0-9a-f]+)", result)
+    if match is None:
+        raise AssertionError(f"job id missing from tool result: {result!r}")
+    return match.group(1)
+
+
 def make_plugin(tmp_path: Path, **overrides) -> OnlineHardwarePlugin:
     cfg = {
         "warranty_enabled": True,
@@ -499,7 +507,7 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
         finally:
             plugin_main.collect_images = original_collect_images
 
-    async def test_subagent_inspection_returns_report_to_caller(self):
+    async def test_subagent_inspection_returns_job_and_report(self):
         original_collect_images = plugin_main.collect_images
 
         async def fake_collect_images(event, ctx, *, limit=3):
@@ -515,12 +523,208 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
 
                 result = await plugin.hardware_disk_inspection(event)
 
-                self.assertTrue(result.startswith("【硬盘图片鉴伪完成】"))
-                self.assertIn("未发现明显矛盾", result)
-                self.assertIn("返回给调用方", result)
-                self.assertNotIn("向用户回复", result)
+                self.assertIn("job_id=", result)
+                self.assertIn("继续其他查询", result)
+                job_id = job_id_from_result(result)
+                job = plugin._inspection_jobs[job_id]
+                self.assertIsNotNone(job.task)
+                await asyncio.wait_for(job.task, timeout=1)
+
+                report = await plugin.hardware_inspection_result(
+                    event, job_id=job_id
+                )
+
+                self.assertTrue(report.startswith("【硬盘图片鉴伪完成】"))
+                self.assertIn("未发现明显矛盾", report)
+                self.assertIn("返回给调用方", report)
+                self.assertNotIn("向用户回复", report)
                 self.assertEqual(plugin.ctx.events, [])
                 self.assertEqual(plugin.ctx.sent_messages, [])
+        finally:
+            plugin_main.collect_images = original_collect_images
+
+    async def test_subagent_inspection_result_waits_for_background_task(self):
+        original_collect_images = plugin_main.collect_images
+
+        async def fake_collect_images(event, ctx, *, limit=3):
+            return [FakeImage()]
+
+        plugin_main.collect_images = fake_collect_images
+        try:
+            with self.temporary_directory() as directory:
+                plugin = make_plugin(Path(directory))
+                await plugin.initialize()
+                inspector = BlockingInspector()
+                plugin.inspector = inspector
+                event = FakeSubAgentEvent()
+
+                started = await plugin.hardware_disk_inspection(event)
+                job_id = job_id_from_result(started)
+                await asyncio.wait_for(inspector.started.wait(), timeout=1)
+
+                pending = await plugin.hardware_inspection_result(
+                    event, job_id=job_id, wait_seconds=0
+                )
+                self.assertIn("仍在进行中", pending)
+
+                async def release_soon():
+                    await asyncio.sleep(0.05)
+                    inspector.release.set()
+
+                release_task = asyncio.create_task(release_soon())
+                report = await plugin.hardware_inspection_result(
+                    event, job_id=job_id, wait_seconds=2
+                )
+                await release_task
+
+                self.assertTrue(report.startswith("【硬盘图片鉴伪完成】"))
+                self.assertIn("未发现明显矛盾", report)
+        finally:
+            plugin_main.collect_images = original_collect_images
+
+    async def test_subagent_inspection_reuses_running_job(self):
+        original_collect_images = plugin_main.collect_images
+
+        async def fake_collect_images(event, ctx, *, limit=3):
+            return [FakeImage()]
+
+        plugin_main.collect_images = fake_collect_images
+        try:
+            with self.temporary_directory() as directory:
+                plugin = make_plugin(Path(directory))
+                await plugin.initialize()
+                inspector = BlockingInspector()
+                plugin.inspector = inspector
+                event = FakeSubAgentEvent()
+
+                first = await plugin.hardware_disk_inspection(event)
+                second = await plugin.hardware_disk_inspection(event)
+                await asyncio.wait_for(inspector.started.wait(), timeout=1)
+
+                self.assertEqual(job_id_from_result(first), job_id_from_result(second))
+                self.assertEqual(len(inspector.calls), 1)
+                inspector.release.set()
+                await next(iter(plugin._inspection_jobs.values())).task
+        finally:
+            plugin_main.collect_images = original_collect_images
+
+    async def test_inspection_result_rejects_other_session(self):
+        original_collect_images = plugin_main.collect_images
+
+        async def fake_collect_images(event, ctx, *, limit=3):
+            return [FakeImage()]
+
+        plugin_main.collect_images = fake_collect_images
+        try:
+            with self.temporary_directory() as directory:
+                plugin = make_plugin(Path(directory))
+                await plugin.initialize()
+                plugin.inspector = FakeInspector()
+                child_event = FakeSubAgentEvent()
+
+                started = await plugin.hardware_disk_inspection(child_event)
+                job_id = job_id_from_result(started)
+                job = plugin._inspection_jobs[job_id]
+                await asyncio.wait_for(job.task, timeout=1)
+
+                denied = await plugin.hardware_inspection_result(
+                    FakeEvent(), job_id=job_id
+                )
+
+                self.assertIn("不属于当前会话", denied)
+        finally:
+            plugin_main.collect_images = original_collect_images
+
+    async def test_subagent_inspection_respects_session_capacity(self):
+        original_collect_images = plugin_main.collect_images
+
+        async def fake_collect_images(event, ctx, *, limit=3):
+            return [FakeImage()]
+
+        plugin_main.collect_images = fake_collect_images
+        try:
+            with self.temporary_directory() as directory:
+                plugin = make_plugin(Path(directory))
+                await plugin.initialize()
+                inspector = BlockingInspector()
+                plugin.inspector = inspector
+                events = [
+                    FakeSubAgentEvent(event_id=f"subagent-event-{index}")
+                    for index in range(3)
+                ]
+
+                first = await plugin.hardware_disk_inspection(events[0])
+                second = await plugin.hardware_disk_inspection(events[1])
+                third = await plugin.hardware_disk_inspection(events[2])
+
+                self.assertIn("job_id=", first)
+                self.assertIn("job_id=", second)
+                self.assertIn("任务过多", third)
+                await asyncio.wait_for(inspector.started.wait(), timeout=1)
+                inspector.release.set()
+                await asyncio.gather(
+                    *(job.task for job in plugin._inspection_jobs.values())
+                )
+        finally:
+            plugin_main.collect_images = original_collect_images
+
+    async def test_terminate_cancels_subagent_inspection_jobs(self):
+        original_collect_images = plugin_main.collect_images
+
+        async def fake_collect_images(event, ctx, *, limit=3):
+            return [FakeImage()]
+
+        plugin_main.collect_images = fake_collect_images
+        try:
+            with self.temporary_directory() as directory:
+                plugin = make_plugin(Path(directory))
+                await plugin.initialize()
+                inspector = BlockingInspector()
+                plugin.inspector = inspector
+                event = FakeSubAgentEvent()
+
+                started = await plugin.hardware_disk_inspection(event)
+                job_id = job_id_from_result(started)
+                job = plugin._inspection_jobs[job_id]
+                await asyncio.wait_for(inspector.started.wait(), timeout=1)
+
+                await plugin.terminate()
+
+                self.assertEqual(plugin._inspection_jobs, {})
+                self.assertTrue(job.task.cancelled())
+        finally:
+            plugin_main.collect_images = original_collect_images
+
+    async def test_expired_inspection_job_is_pruned(self):
+        original_collect_images = plugin_main.collect_images
+
+        async def fake_collect_images(event, ctx, *, limit=3):
+            return [FakeImage()]
+
+        plugin_main.collect_images = fake_collect_images
+        try:
+            with self.temporary_directory() as directory:
+                plugin = make_plugin(Path(directory))
+                await plugin.initialize()
+                plugin.inspector = FakeInspector()
+                event = FakeSubAgentEvent()
+
+                started = await plugin.hardware_disk_inspection(event)
+                job_id = job_id_from_result(started)
+                job = plugin._inspection_jobs[job_id]
+                await asyncio.wait_for(job.task, timeout=1)
+                job.created_at = (
+                    plugin_main.time.time()
+                    - plugin_main._INSPECTION_JOB_TTL_SECONDS
+                    - 1
+                )
+
+                expired = await plugin.hardware_inspection_result(
+                    event, job_id=job_id
+                )
+
+                self.assertIn("未找到", expired)
+                self.assertNotIn(job_id, plugin._inspection_jobs)
         finally:
             plugin_main.collect_images = original_collect_images
 

@@ -5,6 +5,7 @@ import json
 import re
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from core.adapter import IMCapability
@@ -54,7 +55,24 @@ _HARDWARE_TOOL_NAMES = {
     "hardware_warranty_check",
     "hardware_nand_lookup",
     "hardware_disk_inspection",
+    "hardware_inspection_result",
 }
+_INSPECTION_JOB_TTL_SECONDS = 30 * 60
+_INSPECTION_MAX_JOBS = 8
+_INSPECTION_MAX_JOBS_PER_SESSION = 2
+
+
+@dataclass
+class _InspectionJob:
+    """State for one subagent disk inspection job."""
+
+    job_id: str
+    session_id: str
+    key: str
+    created_at: float
+    task: asyncio.Task | None = None
+    status: str = "running"
+    result: str = ""
 
 
 def _register_tool(*, name, description, params, timeout=None):
@@ -74,13 +92,14 @@ CAPABILITY_PROMPT = """【在线硬件查询】
 本会话已挂载以下硬件工具：
 - hardware_warranty_check：西数/东芝/闪迪/致态的保修状态与到期日
 - hardware_nand_lookup：NAND 颗粒 Part Number / Flash ID 解码；query_type 由你按内容选择 part_number 或 flash_id
-- hardware_disk_inspection：硬盘标签照片鉴伪（主会话异步；子代理同步返回报告）
+- hardware_disk_inspection：硬盘标签照片鉴伪（主会话后台报告；子代理启动后台任务并返回 job_id）
+- hardware_inspection_result：取回子代理硬盘图片分析任务的结果（仅限本会话任务；主会话不要调用；可等待 0–30 秒）
 规则：
 1. 所有工具返回都只提供事实或状态，不直接面向用户；由调用方决定如何呈现。语气、称呼、情绪可以自由发挥，但序列号、型号、日期、保修状态等事实必须与工具结果保持一致，不要改写、换算或补全，也不要直接复读整段工具输出。
 2. 用户用自然语言提到硬盘、质保、保修、颗粒、序列号，或发来硬盘照片时，先调用对应工具，不要凭记忆作答。
 3. 工具没有给出的信息就不要说；宁可说“查不到”，也不要猜。
 4. 品牌、序列号或查询类型不明确时，先向用户追问或让用户发送图片，不要猜；只有用户提供图片且参数留空时才交给图片识别。质保自动查询仅支持西部数据、东芝、闪迪、致态；超出范围不要调用工具，也不要假装查询过，直接说明暂不支持自动查询。
-5. 主会话中的硬盘图片分析是异步的：工具受理后只需简短告知用户已开始，不要编造分析结果；报告完成后会回到你这里，再由你按人设转述给用户。子代理调用时会等待分析结果，工具直接返回报告，由子代理整理后返回调用方。"""
+5. 主会话中的硬盘图片分析是异步的：工具受理后只需简短告知用户已开始，不要编造分析结果；报告完成后会回到你这里，再由你按人设转述给用户。子代理调用 hardware_disk_inspection 时会立即得到 job_id，不会等待结果；子代理应继续其他查询，并在最终回答前调用 hardware_inspection_result 取回报告，再把结论与依据整理后返回调用方。"""
 
 
 class OnlineHardwarePlugin(BasePlugin):
@@ -123,6 +142,7 @@ class OnlineHardwarePlugin(BasePlugin):
 
         self.cache: JsonCache | None = None
         self._inspection_tasks: dict[str, asyncio.Task] = {}
+        self._inspection_jobs: dict[str, _InspectionJob] = {}
 
     async def initialize(self):
         if self.cache is not None:
@@ -141,6 +161,10 @@ class OnlineHardwarePlugin(BasePlugin):
     async def terminate(self):
         tasks = list(self._inspection_tasks.values())
         self._inspection_tasks.clear()
+        for job in self._inspection_jobs.values():
+            if job.task is not None:
+                tasks.append(job.task)
+        self._inspection_jobs.clear()
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -354,6 +378,131 @@ class OnlineHardwarePlugin(BasePlugin):
             )
         return NandQuery(query=cleaned, query_type=query_type)
 
+    # --------------------------------------------------------- inspection jobs
+
+    @staticmethod
+    def _event_session(event) -> tuple[object | None, str]:
+        target = getattr(event, "target_session", None) or getattr(
+            event, "session", None
+        )
+        session_id = str(
+            getattr(target, "sid", "") or getattr(event, "sid", "") or ""
+        ).strip()
+        return target, session_id
+
+    def _prune_inspection_jobs(self) -> None:
+        now = time.time()
+        for job_id, job in list(self._inspection_jobs.items()):
+            if job.task is not None and not job.task.done():
+                continue
+            if now - job.created_at >= _INSPECTION_JOB_TTL_SECONDS:
+                self._inspection_jobs.pop(job_id, None)
+
+    def _find_running_inspection_job(
+        self, session_id: str, key: str
+    ) -> _InspectionJob | None:
+        for job in self._inspection_jobs.values():
+            if (
+                job.session_id == session_id
+                and job.key == key
+                and job.status == "running"
+                and job.task is not None
+                and not job.task.done()
+            ):
+                return job
+        return None
+
+    def _ensure_inspection_job_capacity(self, session_id: str) -> bool:
+        self._prune_inspection_jobs()
+        while True:
+            jobs = list(self._inspection_jobs.values())
+            session_jobs = [job for job in jobs if job.session_id == session_id]
+            global_full = len(jobs) >= _INSPECTION_MAX_JOBS
+            session_full = len(session_jobs) >= _INSPECTION_MAX_JOBS_PER_SESSION
+            if not global_full and not session_full:
+                return True
+            candidates: list[_InspectionJob] = []
+            if session_full:
+                candidates = [
+                    job
+                    for job in session_jobs
+                    if job.task is not None and job.task.done()
+                ]
+            if not candidates and global_full:
+                candidates = [
+                    job
+                    for job in jobs
+                    if job.task is not None and job.task.done()
+                ]
+            if not candidates:
+                return False
+            victim = min(candidates, key=lambda job: job.created_at)
+            self._inspection_jobs.pop(victim.job_id, None)
+
+    def _start_inspection_job(
+        self,
+        session_id: str,
+        key: str,
+        sources: list[str],
+        note: str,
+    ) -> _InspectionJob | None:
+        if not self._ensure_inspection_job_capacity(session_id):
+            return None
+        job_id = f"inspect_{uuid.uuid4().hex}"
+        job = _InspectionJob(
+            job_id=job_id,
+            session_id=session_id,
+            key=key,
+            created_at=time.time(),
+        )
+        self._inspection_jobs[job_id] = job
+        job.task = asyncio.create_task(
+            self._run_inspection_job(job_id, sources, note)
+        )
+        return job
+
+    async def _run_inspection_job(
+        self,
+        job_id: str,
+        sources: list[str],
+        note: str,
+    ) -> None:
+        job = self._inspection_jobs.get(job_id)
+        if job is None:
+            return
+        try:
+            prompt, _ = await self._build_inspection_prompt(
+                sources, note, is_subagent=True
+            )
+        except asyncio.CancelledError:
+            job.status = "cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001 - keep the job alive for the caller
+            logger.warning("[online_hardware] disk inspection job failed: %s", exc)
+            job.status = "failed"
+            job.result = (
+                "【硬盘图片鉴伪未完成】分析出现异常。"
+                "请如实返回给调用方并建议稍后重试，不要编造任何分析结论。"
+            )
+        else:
+            job.status = "done"
+            job.result = prompt
+
+    @staticmethod
+    def _started_inspection_message(job_id: str) -> str:
+        return (
+            f"状态：已开始后台分析硬盘照片（job_id={job_id}）。"
+            "请继续其他查询，不要编造任何分析结论；最终回答前调用 "
+            "hardware_inspection_result 取回报告，再整理后返回调用方。"
+        )
+
+    @staticmethod
+    def _running_inspection_message(job_id: str) -> str:
+        return (
+            f"状态：这张硬盘照片已在后台分析中（job_id={job_id}）。"
+            "请继续其他查询，最终回答前调用 hardware_inspection_result 取回报告。"
+        )
+
     # ------------------------------------------------------------------ tools
 
     @_register_tool(
@@ -529,9 +678,10 @@ class OnlineHardwarePlugin(BasePlugin):
             "当用户发送或引用同一块机械硬盘的 1-3 张照片并要求鉴定硬盘真假、"
             "检查标签矛盾或分析硬盘图片时调用。note 可传入用户补充说明。"
             "主会话中分析在后台进行，工具会立即返回受理结果；此时只需简短告知用户正在分析，"
-            "不要编造结论。子代理调用时会等待分析结果，工具直接返回报告。"
+            "不要编造结论。子代理调用时会立即返回 job_id，不等待分析完成；"
+            "请继续其他查询，并在最终回答前调用 hardware_inspection_result 取回报告。"
             "工具结果只提供事实和状态，不直接面向用户；由调用方决定如何呈现。"
-            "主会话完成后报告会回到调用方；子代理会拿到报告并整理后返回父代理。"
+            "主会话完成后报告会回到调用方；子代理取回报告后整理返回父代理。"
         ),
         params={
             "type": "object",
@@ -540,7 +690,7 @@ class OnlineHardwarePlugin(BasePlugin):
             },
             "required": [],
         },
-        timeout=210,
+        timeout=90,
     )
     async def hardware_disk_inspection(
         self,
@@ -563,26 +713,25 @@ class OnlineHardwarePlugin(BasePlugin):
             logger.warning("[online_hardware] disk image collection failed: %s", exc)
             return "状态：硬盘图片分析失败，未开始分析，请稍后重试。"
 
-        target = getattr(event, "target_session", None) or getattr(
-            event, "session", None
-        )
-        session_id = str(
-            getattr(target, "sid", "")
-            or getattr(event, "sid", "")
-            or ""
-        ).strip()
+        target, session_id = self._event_session(event)
         if not session_id:
             return "状态：无法确定当前会话，未开始硬盘图片分析。"
         is_subagent = getattr(target, "kind", "") == "subagent"
         note_text = str(note or "").strip()
+        key = str(getattr(event, "event_id", "") or f"{session_id}:{id(event)}")
 
         if is_subagent:
-            prompt, _ = await self._build_inspection_prompt(
-                sources, note_text, is_subagent=True
-            )
-            return prompt
+            existing = self._find_running_inspection_job(session_id, key)
+            if existing is not None:
+                return self._running_inspection_message(existing.job_id)
+            job = self._start_inspection_job(session_id, key, sources, note_text)
+            if job is None:
+                return (
+                    "状态：当前后台分析任务过多，请稍后再试。"
+                    "已启动的任务可用 hardware_inspection_result 取回。"
+                )
+            return self._started_inspection_message(job.job_id)
 
-        key = str(getattr(event, "event_id", "") or f"{session_id}:{id(event)}")
         running = self._inspection_tasks.get(key)
         if running is not None and not running.done():
             return "状态：这张硬盘照片已在后台分析中，报告完成后会回到你这里。"
@@ -596,6 +745,80 @@ class OnlineHardwarePlugin(BasePlugin):
             "状态：已开始后台分析硬盘照片。请简短告诉用户正在分析，"
             "现在不要编造任何分析结论；报告完成后会回到你这里，再由你按人设回复用户。"
         )
+
+    @_register_tool(
+        name="hardware_inspection_result",
+        description=(
+            "查询子代理硬盘图片分析任务的结果（主会话不要调用）。"
+            "子代理启动 hardware_disk_inspection 后，"
+            "应继续其他查询，并在最终回答前调用本工具取回报告；"
+            "job_id 必须使用启动时返回的值。wait_seconds 可等待 0-30 秒，0 表示立即返回。"
+            "工具只返回报告或状态，不直接面向用户；由调用方决定如何呈现。"
+        ),
+        params={
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "hardware_disk_inspection 返回的 job_id",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "最多等待秒数，0 表示立即返回，最大 30",
+                    "minimum": 0,
+                    "maximum": 30,
+                    "default": 0,
+                },
+            },
+            "required": ["job_id"],
+        },
+        timeout=45,
+    )
+    async def hardware_inspection_result(
+        self,
+        event: KiraMessageBatchEvent,
+        job_id: str = "",
+        wait_seconds: int = 0,
+    ) -> str:
+        if not self.inspection_enabled:
+            return "状态：硬盘图片分析功能已关闭。"
+        job_id = str(job_id or "").strip().strip("\"'")
+        if not job_id:
+            return "状态：缺少 job_id。请使用 hardware_disk_inspection 返回的 job_id。"
+        self._prune_inspection_jobs()
+        job = self._inspection_jobs.get(job_id)
+        if job is None:
+            return "状态：未找到该硬盘图片分析任务，可能已完成并过期，请重新发起。"
+        _, session_id = self._event_session(event)
+        if not session_id or job.session_id != session_id:
+            return "状态：该硬盘图片分析任务不属于当前会话，无法取回。"
+        try:
+            wait = int(wait_seconds or 0)
+        except (TypeError, ValueError):
+            wait = 0
+        wait = max(0, min(wait, 30))
+        if job.status == "running" and job.task is not None and wait > 0:
+            await asyncio.wait({job.task}, timeout=wait)
+        if job.status == "running":
+            if job.task is not None and job.task.done():
+                if job.task.cancelled():
+                    job.status = "cancelled"
+                else:
+                    job.status = "failed"
+                    job.result = (
+                        "【硬盘图片鉴伪未完成】分析出现异常。"
+                        "请如实返回给调用方并建议稍后重试，不要编造任何分析结论。"
+                    )
+            else:
+                return (
+                    f"状态：硬盘图片分析仍在进行中（job_id={job_id}）。"
+                    "请继续其他查询，稍后再调用 hardware_inspection_result 取回结果。"
+                )
+        if job.status == "cancelled":
+            return "状态：该硬盘图片分析任务已取消，请重新发起。"
+        if job.status == "failed":
+            return job.result or "状态：硬盘图片分析失败，请稍后重试。"
+        return job.result or "状态：硬盘图片分析没有返回结果，请稍后重试。"
 
     def _discard_inspection_task(self, key: str, task: asyncio.Task) -> None:
         if self._inspection_tasks.get(key) is task:
