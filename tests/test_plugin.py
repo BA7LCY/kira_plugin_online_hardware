@@ -79,14 +79,27 @@ def _install_core_stubs() -> None:
             self.group_id = group_id
 
     class Session:
-        def __init__(self, adapter_name="", session_type="dm", session_id=""):
+        def __init__(
+            self,
+            adapter_name="",
+            session_type="dm",
+            session_id="",
+            peer_id=None,
+            kind="im",
+            parent_id=None,
+            **kwargs,
+        ):
             self.adapter_name = adapter_name
             self.session_type = session_type
-            self.session_id = session_id
+            self.session_id = peer_id or session_id
+            self.peer_id = self.session_id
+            self.kind = kind
+            self.parent_id = parent_id
+            self.__dict__.update(kwargs)
 
         @property
         def sid(self):
-            return f"{self.adapter_name}:{self.session_type}:{self.session_id}"
+            return f"{self.adapter_name}:{self.session_type}:{self.peer_id}"
 
     class KiraIMMessage:
         def __init__(self, **kwargs):
@@ -248,6 +261,30 @@ class FakeEvent:
         self.messages = [FakeMessage(text)] if text else []
         self.extra = extra if extra is not None else {}
         self.event_id = event_id
+
+
+class FakeSubAgentEvent(FakeEvent):
+    """SubAgentEvent keeps the parent sid while target_session is the child."""
+
+    def __init__(
+        self,
+        text: str = "",
+        child_sid: str = "subagent:dm:sess_child",
+        event_id: str = "subagent-event-1",
+    ):
+        super().__init__(text=text, event_id=event_id)
+        self.adapter = SimpleNamespace(name="webchat")
+        self.session = SimpleNamespace(
+            sid=self.sid,
+            adapter_name="webchat",
+            kind="im",
+        )
+        self.source_session = self.session
+        self.target_session = SimpleNamespace(
+            sid=child_sid,
+            adapter_name="subagent",
+            kind="subagent",
+        )
 
 
 class FakeWarrantyProvider:
@@ -462,6 +499,48 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
         finally:
             plugin_main.collect_images = original_collect_images
 
+    async def test_subagent_inspection_returns_report_to_caller(self):
+        original_collect_images = plugin_main.collect_images
+
+        async def fake_collect_images(event, ctx, *, limit=3):
+            return [FakeImage()]
+
+        plugin_main.collect_images = fake_collect_images
+        try:
+            with self.temporary_directory() as directory:
+                plugin = make_plugin(Path(directory))
+                await plugin.initialize()
+                plugin.inspector = FakeInspector()
+                event = FakeSubAgentEvent()
+
+                result = await plugin.hardware_disk_inspection(event)
+
+                self.assertTrue(result.startswith("【硬盘图片鉴伪完成】"))
+                self.assertIn("未发现明显矛盾", result)
+                self.assertIn("返回给调用方", result)
+                self.assertNotIn("向用户回复", result)
+                self.assertEqual(plugin.ctx.events, [])
+                self.assertEqual(plugin.ctx.sent_messages, [])
+        finally:
+            plugin_main.collect_images = original_collect_images
+
+    async def test_capability_prompt_is_skipped_without_hardware_tools(self):
+        with self.temporary_directory() as directory:
+            plugin = make_plugin(Path(directory))
+            await plugin.initialize()
+            tools_prompt = SimpleNamespace(name="tools", content="基础工具说明")
+            request = SimpleNamespace(
+                system_prompt=[tools_prompt],
+                user_prompt=[],
+                tool_set=SimpleNamespace(
+                    tools=[SimpleNamespace(name="spawn_agent")]
+                ),
+            )
+
+            await plugin.inject_capability_prompt(FakeEvent(), request)
+
+            self.assertEqual(tools_prompt.content, "基础工具说明")
+
     async def test_inspection_notification_prompt_is_injected_for_model(self):
         with self.temporary_directory() as directory:
             plugin = make_plugin(Path(directory))
@@ -471,6 +550,9 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
             request = SimpleNamespace(
                 system_prompt=[tools_prompt],
                 user_prompt=user_prompt,
+                tool_set=SimpleNamespace(
+                    tools=[SimpleNamespace(name="hardware_disk_inspection")]
+                ),
             )
             notification = SimpleNamespace(
                 extra={
@@ -538,7 +620,8 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("vision_fail_message", schema)
 
     async def test_capability_prompt_leaves_replies_to_model_persona(self):
-        self.assertIn("最终对用户的回复由你按当前人设组织", plugin_main.CAPABILITY_PROMPT)
+        self.assertIn("不直接面向用户", plugin_main.CAPABILITY_PROMPT)
+        self.assertIn("由调用方决定如何呈现", plugin_main.CAPABILITY_PROMPT)
         self.assertIn("先向用户追问", plugin_main.CAPABILITY_PROMPT)
         self.assertIn("超出范围不要调用工具", plugin_main.CAPABILITY_PROMPT)
         self.assertNotIn("希捷", plugin_main.CAPABILITY_PROMPT)
@@ -567,7 +650,12 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
             plugin = make_plugin(Path(directory))
             await plugin.initialize()
             tools_prompt = SimpleNamespace(name="tools", content="基础工具说明")
-            request = SimpleNamespace(system_prompt=[tools_prompt])
+            request = SimpleNamespace(
+                system_prompt=[tools_prompt],
+                tool_set=SimpleNamespace(
+                    tools=[SimpleNamespace(name="hardware_warranty_check")]
+                ),
+            )
 
             await plugin.inject_capability_prompt(FakeEvent(), request)
 

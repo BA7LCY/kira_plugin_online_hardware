@@ -51,18 +51,37 @@ REGION_DISPLAY = {
 _INSPECTION_MARKER = "_online_hardware_inspection"
 _INSPECTION_PROMPT_KEY = "_online_hardware_prompt"
 _INSPECTION_TRIGGER = "[ONLINE_HARDWARE_INSPECTION_RESULT]"
+_HARDWARE_TOOL_NAMES = {
+    "hardware_warranty_check",
+    "hardware_nand_lookup",
+    "hardware_disk_inspection",
+}
+
+
+def _register_tool(*, name, description, params, timeout=None):
+    """Register a tool with a timeout when the running KiraAI supports it."""
+    try:
+        return register.tool(
+            name=name,
+            description=description,
+            params=params,
+            timeout=timeout,
+        )
+    except TypeError:
+        return register.tool(name=name, description=description, params=params)
+
 
 CAPABILITY_PROMPT = """【在线硬件查询】
 本会话已挂载以下硬件工具：
 - hardware_warranty_check：西数/东芝/闪迪/致态的保修状态与到期日
 - hardware_nand_lookup：NAND 颗粒 Part Number / Flash ID 解码；query_type 由你按内容选择 part_number 或 flash_id
-- hardware_disk_inspection：硬盘标签照片鉴伪（异步，完成后报告会回到你这里）
+- hardware_disk_inspection：硬盘标签照片鉴伪（主会话异步；子代理同步返回报告）
 规则：
-1. 所有工具返回都只提供事实或状态；最终对用户的回复由你按当前人设组织。语气、称呼、情绪可以自由发挥，但序列号、型号、日期、保修状态等事实必须与工具结果保持一致，不要改写、换算或补全，也不要直接复读整段工具输出。
+1. 所有工具返回都只提供事实或状态，不直接面向用户；由调用方决定如何呈现。语气、称呼、情绪可以自由发挥，但序列号、型号、日期、保修状态等事实必须与工具结果保持一致，不要改写、换算或补全，也不要直接复读整段工具输出。
 2. 用户用自然语言提到硬盘、质保、保修、颗粒、序列号，或发来硬盘照片时，先调用对应工具，不要凭记忆作答。
 3. 工具没有给出的信息就不要说；宁可说“查不到”，也不要猜。
-4. 品牌、序列号或查询类型不明确时，先向用户追问或让用户发送图片，不要猜；只有用户提供图片且参数留空时才交给图片识别。质保自动查询仅支持西部数据、东芝、闪迪、致态；超出范围不要调用工具，也不要假装查询过，直接按人设说明暂不支持自动查询。
-5. 硬盘图片分析是异步的：工具受理后只需简短告知用户已开始，不要编造分析结果；报告完成后会回到你这里，再由你按人设转述给用户。"""
+4. 品牌、序列号或查询类型不明确时，先向用户追问或让用户发送图片，不要猜；只有用户提供图片且参数留空时才交给图片识别。质保自动查询仅支持西部数据、东芝、闪迪、致态；超出范围不要调用工具，也不要假装查询过，直接说明暂不支持自动查询。
+5. 主会话中的硬盘图片分析是异步的：工具受理后只需简短告知用户已开始，不要编造分析结果；报告完成后会回到你这里，再由你按人设转述给用户。子代理调用时会等待分析结果，工具直接返回报告，由子代理整理后返回调用方。"""
 
 
 class OnlineHardwarePlugin(BasePlugin):
@@ -139,19 +158,24 @@ class OnlineHardwarePlugin(BasePlugin):
     @on.llm_request()
     async def inject_capability_prompt(self, event, request, _tag_set=None, *_):
         """Tell the model which tools exist and inject async inspection results."""
-        try:
-            injected = False
-            for prompt in request.system_prompt:
-                if getattr(prompt, "name", "") == "tools":
-                    prompt.content = f"{prompt.content}\n\n{CAPABILITY_PROMPT}"
-                    injected = True
-                    break
-            if not injected:
-                from core.prompt_manager import Prompt
+        if self._has_hardware_tool(request):
+            try:
+                injected = False
+                for prompt in request.system_prompt:
+                    if getattr(prompt, "name", "") == "tools":
+                        prompt.content = f"{prompt.content}\n\n{CAPABILITY_PROMPT}"
+                        injected = True
+                        break
+                if not injected:
+                    from core.prompt_manager import Prompt
 
-                request.system_prompt.append(Prompt(CAPABILITY_PROMPT, name="online_hardware"))
-        except Exception as exc:
-            logger.warning("[online_hardware] capability prompt injection failed: %s", exc)
+                    request.system_prompt.append(
+                        Prompt(CAPABILITY_PROMPT, name="online_hardware")
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "[online_hardware] capability prompt injection failed: %s", exc
+                )
         try:
             inspection_prompt = self._notification_prompt(event)
             if inspection_prompt:
@@ -167,6 +191,14 @@ class OnlineHardwarePlugin(BasePlugin):
                 )
         except Exception as exc:
             logger.warning("[online_hardware] inspection prompt injection failed: %s", exc)
+
+    @staticmethod
+    def _has_hardware_tool(request) -> bool:
+        tool_set = getattr(request, "tool_set", None)
+        tools = getattr(tool_set, "tools", None) or []
+        return any(
+            getattr(tool, "name", "") in _HARDWARE_TOOL_NAMES for tool in tools
+        )
 
     @staticmethod
     def _notification_prompt(event) -> str:
@@ -325,14 +357,14 @@ class OnlineHardwarePlugin(BasePlugin):
 
     # ------------------------------------------------------------------ tools
 
-    @register.tool(
+    @_register_tool(
         name="hardware_warranty_check",
         description=(
             "当用户要求查询西数、东芝、闪迪、致态的保修或质保状态时调用。"
             "brand 只接受下面列出的品牌 ID；品牌无法确定时不要猜，先向用户追问，"
             "或让用户发送产品标签图片后省略该参数。用户提供图片且未说明序列号时，"
             "serial 留空，由图片识别提取；用户没有提供序列号时先追问，不要编造。"
-            "工具只返回官网查到的完整字段和状态，最终对用户的回复由你按当前人设组织。"
+            "工具只返回官网查到的完整字段和状态，不直接面向用户；由调用方决定如何呈现。"
         ),
         params={
             "type": "object",
@@ -356,6 +388,7 @@ class OnlineHardwarePlugin(BasePlugin):
             },
             "required": [],
         },
+        timeout=90,
     )
     async def hardware_warranty_check(
         self,
@@ -424,14 +457,14 @@ class OnlineHardwarePlugin(BasePlugin):
             logger.warning("[online_hardware] warranty query failed: %s", exc)
             return f"状态：质保查询失败：{exc}"
 
-    @register.tool(
+    @_register_tool(
         name="hardware_nand_lookup",
         description=(
             "当用户要求查询 NAND 颗粒、Flash ID、物料型号或颗粒解码时调用。"
             "query_type 由你根据用户给出的内容判断：厂商型号填 part_number，"
             "十六进制 Flash ID 填 flash_id；不确定时先向用户确认，不要猜。"
             "用户只提供芯片图片时 query 留空，由图片识别决定类型。"
-            "工具只返回完整字段和状态，最终对用户的回复由你按当前人设组织。"
+            "工具只返回完整字段和状态，不直接面向用户；由调用方决定如何呈现。"
         ),
         params={
             "type": "object",
@@ -449,6 +482,7 @@ class OnlineHardwarePlugin(BasePlugin):
             },
             "required": [],
         },
+        timeout=90,
     )
     async def hardware_nand_lookup(
         self,
@@ -490,14 +524,15 @@ class OnlineHardwarePlugin(BasePlugin):
             logger.warning("[online_hardware] nand query failed: %s", exc)
             return f"状态：NAND 物料查询失败：{exc}"
 
-    @register.tool(
+    @_register_tool(
         name="hardware_disk_inspection",
         description=(
             "当用户发送或引用同一块机械硬盘的 1-3 张照片并要求鉴定硬盘真假、"
             "检查标签矛盾或分析硬盘图片时调用。note 可传入用户补充说明。"
-            "分析在后台进行，工具会立即返回受理结果；此时只需简短告知用户正在分析，"
-            "不要编造结论。工具结果只是状态，最终对用户的回复由你按当前人设组织；"
-            "完成后报告会作为系统提示回到你这里。"
+            "主会话中分析在后台进行，工具会立即返回受理结果；此时只需简短告知用户正在分析，"
+            "不要编造结论。子代理调用时会等待分析结果，工具直接返回报告。"
+            "工具结果只提供事实和状态，不直接面向用户；由调用方决定如何呈现。"
+            "主会话完成后报告会回到调用方；子代理会拿到报告并整理后返回父代理。"
         ),
         params={
             "type": "object",
@@ -506,6 +541,7 @@ class OnlineHardwarePlugin(BasePlugin):
             },
             "required": [],
         },
+        timeout=210,
     )
     async def hardware_disk_inspection(
         self,
@@ -528,20 +564,30 @@ class OnlineHardwarePlugin(BasePlugin):
             logger.warning("[online_hardware] disk image collection failed: %s", exc)
             return "状态：硬盘图片分析失败，未开始分析，请稍后重试。"
 
+        target = getattr(event, "target_session", None) or getattr(
+            event, "session", None
+        )
         session_id = str(
-            getattr(event, "sid", "")
-            or getattr(getattr(event, "session", None), "sid", "")
+            getattr(target, "sid", "")
+            or getattr(event, "sid", "")
             or ""
         ).strip()
         if not session_id:
             return "状态：无法确定当前会话，未开始硬盘图片分析。"
+        is_subagent = getattr(target, "kind", "") == "subagent"
+        note_text = str(note or "").strip()
+
+        if is_subagent:
+            prompt, _ = await self._build_inspection_prompt(
+                sources, note_text, is_subagent=True
+            )
+            return prompt
 
         key = str(getattr(event, "event_id", "") or f"{session_id}:{id(event)}")
         running = self._inspection_tasks.get(key)
         if running is not None and not running.done():
             return "状态：这张硬盘照片已在后台分析中，报告完成后会回到你这里。"
 
-        note_text = str(note or "").strip()
         task = asyncio.create_task(self._run_inspection(session_id, sources, note_text))
         self._inspection_tasks[key] = task
         task.add_done_callback(
@@ -557,36 +603,72 @@ class OnlineHardwarePlugin(BasePlugin):
             self._inspection_tasks.pop(key, None)
 
     async def _run_inspection(
-        self, session_id: str, sources: list[str], note: str
+        self,
+        session_id: str,
+        sources: list[str],
+        note: str,
     ) -> None:
+        prompt, body = await self._build_inspection_prompt(
+            sources, note, is_subagent=False
+        )
+        if await self._publish_inspection_result(session_id, prompt):
+            return
+        await self._send_inspection_fallback(session_id, body)
+
+    async def _build_inspection_prompt(
+        self,
+        sources: list[str],
+        note: str,
+        *,
+        is_subagent: bool,
+    ) -> tuple[str, str]:
         try:
             report = await self.inspector.analyze(sources, note)
             body = report.render()
-            prompt = (
-                "【硬盘图片鉴伪完成】以下是后台生成的硬盘照片分析报告。"
-                "请按你当前的人设向用户回复，结论与依据以报告为准，"
-                "型号、日期、数字等事实逐字引用，不要编造报告之外的内容。\n\n"
-                f"{body}"
-            )
+            if is_subagent:
+                prompt = (
+                    "【硬盘图片鉴伪完成】以下是硬盘照片分析报告。"
+                    "请把结论与依据整理后返回给调用方，"
+                    "型号、日期、数字等事实逐字引用，不要编造报告之外的内容。\n\n"
+                    f"{body}"
+                )
+            else:
+                prompt = (
+                    "【硬盘图片鉴伪完成】以下是后台生成的硬盘照片分析报告。"
+                    "请按你当前的人设向用户回复，结论与依据以报告为准，"
+                    "型号、日期、数字等事实逐字引用，不要编造报告之外的内容。\n\n"
+                    f"{body}"
+                )
         except InspectionError as exc:
-            body = f"【硬盘图片鉴伪未完成】后台分析没有得出结果，原因：{exc}"
-            prompt = (
-                "【硬盘图片鉴伪未完成】后台分析没有得出结果，原因如下。"
-                "请如实告知用户，不要编造任何分析结论。\n\n"
-                f"{exc}"
-            )
+            body = f"【硬盘图片鉴伪未完成】分析没有得出结果，原因：{exc}"
+            if is_subagent:
+                prompt = (
+                    "【硬盘图片鉴伪未完成】分析没有得出结果，原因如下。"
+                    "请如实返回给调用方，不要编造任何分析结论。\n\n"
+                    f"{exc}"
+                )
+            else:
+                prompt = (
+                    "【硬盘图片鉴伪未完成】后台分析没有得出结果，原因如下。"
+                    "请如实告知用户，不要编造任何分析结论。\n\n"
+                    f"{exc}"
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("[online_hardware] disk inspection failed: %s", exc)
-            body = "【硬盘图片鉴伪未完成】后台分析出现异常，请稍后重试。"
-            prompt = (
-                "【硬盘图片鉴伪未完成】后台分析出现异常。"
-                "请如实告知用户稍后重试，不要编造任何分析结论。"
-            )
-        if await self._publish_inspection_result(session_id, prompt):
-            return
-        await self._send_inspection_fallback(session_id, body)
+            body = "【硬盘图片鉴伪未完成】分析出现异常，请稍后重试。"
+            if is_subagent:
+                prompt = (
+                    "【硬盘图片鉴伪未完成】分析出现异常。"
+                    "请如实返回给调用方并建议稍后重试，不要编造任何分析结论。"
+                )
+            else:
+                prompt = (
+                    "【硬盘图片鉴伪未完成】后台分析出现异常。"
+                    "请如实告知用户稍后重试，不要编造任何分析结论。"
+                )
+        return prompt, body
 
     async def _publish_inspection_result(self, sid: str, prompt: str) -> bool:
         try:
@@ -616,7 +698,11 @@ class OnlineHardwarePlugin(BasePlugin):
         if session is not None:
             adapter_name = str(getattr(session, "adapter_name", "") or adapter_name)
             session_type = str(getattr(session, "session_type", "") or session_type)
-            target_session_id = str(getattr(session, "session_id", "") or target_session_id)
+            target_session_id = str(
+                getattr(session, "peer_id", "")
+                or getattr(session, "session_id", "")
+                or target_session_id
+            )
         adapter = self.ctx.adapter_mgr.get_adapter(adapter_name)
         if adapter is None:
             raise RuntimeError(f"adapter not found: {adapter_name}")
@@ -649,7 +735,8 @@ class OnlineHardwarePlugin(BasePlugin):
         event.session = Session(
             adapter_name=adapter_name,
             session_type=session_type,
-            session_id=target_session_id,
+            peer_id=target_session_id,
+            kind="im",
         )
         trigger = getattr(event, "trigger", None)
         if callable(trigger):

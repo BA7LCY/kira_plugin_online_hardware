@@ -11,6 +11,8 @@ async def collect_images(event, ctx, *, limit: int = 3):
     if not messages:
         return []
     sender_id = getattr(messages[-1].sender, "user_id", None)
+    target = getattr(event, "target_session", None)
+    history_session_id = getattr(target, "sid", "") or event.sid
 
     async def scan(chain, destination, depth: int = 0, seen: set[str] | None = None):
         if depth > 6:
@@ -27,7 +29,7 @@ async def collect_images(event, ctx, *, limit: int = 3):
                 if embedded is None:
                     try:
                         record = await ctx.message_history.get_message(
-                            session_id=event.sid,
+                            session_id=history_session_id,
                             platform_message_id=element.message_id,
                             self_id=event.self_id,
                         )
