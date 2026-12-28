@@ -79,8 +79,8 @@
   },
   "inspect_enabled": {
     "type": "switch",
-    "name": "启用硬盘图片分析",
-    "hint": "默认关闭；启用后需配置独立 API",
+    "name": "启用 HDD / SSD 图片鉴伪",
+    "hint": "默认关闭；启用后需配置独立 API。原图将发送至所配置的服务，建议先遮挡 PSID 等敏感信息。",
     "default": false
   },
   "inspect_api_base": {

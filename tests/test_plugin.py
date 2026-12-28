@@ -25,8 +25,12 @@ def _install_core_stubs() -> None:
             self.plugin_cfg = cfg
 
     class Register:
-        def tool(self, *args, **kwargs):
+        def __init__(self):
+            self.tools = {}
+
+        def tool(self, *, name, description, params, timeout=None):
             def decorator(func):
+                self.tools[name] = params
                 return func
             return decorator
 
@@ -337,7 +341,7 @@ class FakeNandProvider:
 
 
 class FakeInspector:
-    async def analyze(self, images, note=""):
+    async def analyze(self, images, note="", *, disk_type="auto"):
         return InspectionReport(
             text="结论：未发现明显矛盾\n疑点与依据：无",
             verdict="未发现明显矛盾",
@@ -350,7 +354,7 @@ class BlockingInspector:
         self.release = asyncio.Event()
         self.calls = []
 
-    async def analyze(self, images, note=""):
+    async def analyze(self, images, note="", *, disk_type="auto"):
         self.calls.append((images, note))
         self.started.set()
         await self.release.wait()
@@ -460,6 +464,29 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("缺少查询类型", result)
             self.assertEqual(provider.calls, [])
 
+    def test_single_disk_tool_registration(self):
+        tools = sys.modules["core.plugin"].register.tools
+        self.assertEqual(
+            set(tools),
+            {"hardware_warranty_check", "hardware_nand_lookup", "hardware_disk_inspection"},
+        )
+        self.assertEqual(plugin_main._HARDWARE_TOOL_NAMES, set(tools))
+        self.assertNotIn("hardware_inspection_result", plugin_main.CAPABILITY_PROMPT)
+        schema = tools["hardware_disk_inspection"]
+        self.assertEqual(schema["required"], [])
+        self.assertEqual(set(schema["properties"]), {"note", "disk_type", "job_id", "wait_seconds"})
+        self.assertEqual(schema["properties"]["wait_seconds"]["maximum"], 30)
+
+    async def test_invalid_poll_never_starts_an_inspection(self):
+        with self.temporary_directory() as directory:
+            plugin = make_plugin(Path(directory))
+            await plugin.initialize()
+            event = FakeSubAgentEvent()
+            for args in ({"job_id": " "}, {"job_id": "invalid"}, {"wait_seconds": 5}):
+                response = await plugin.hardware_disk_inspection(event, **args)
+                self.assertRegex(response, "job_id|未找到")
+            self.assertEqual(plugin._inspection_jobs, {})
+
     async def test_inspection_reason_is_not_truncated(self):
         reason = "疑点" * 150
         report = InspectionReport(
@@ -540,10 +567,16 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(job.task)
                 await asyncio.wait_for(job.task, timeout=1)
 
-                report = await plugin.hardware_inspection_result(
-                    event, job_id=job_id
+                plugin_main.collect_images = original_collect_images
+                other_child = FakeSubAgentEvent(child_sid="subagent:dm:sess_other")
+                denied = await plugin.hardware_disk_inspection(other_child, job_id=job_id)
+                self.assertIn("不属于当前会话", denied)
+                # A later turn in the same child session has no attachment.
+                report = await plugin.hardware_disk_inspection(
+                    FakeSubAgentEvent(event_id="later"), job_id=job_id
                 )
 
+                self.assertEqual(len(plugin._inspection_jobs), 1)
                 self.assertTrue(report.startswith("【硬盘图片鉴伪完成】"))
                 self.assertIn("未发现明显矛盾", report)
                 self.assertIn("返回给调用方", report)
@@ -572,7 +605,7 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
                 job_id = job_id_from_result(started)
                 await asyncio.wait_for(inspector.started.wait(), timeout=1)
 
-                pending = await plugin.hardware_inspection_result(
+                pending = await plugin.hardware_disk_inspection(
                     event, job_id=job_id, wait_seconds=0
                 )
                 self.assertIn("仍在进行中", pending)
@@ -582,7 +615,7 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
                     inspector.release.set()
 
                 release_task = asyncio.create_task(release_soon())
-                report = await plugin.hardware_inspection_result(
+                report = await plugin.hardware_disk_inspection(
                     event, job_id=job_id, wait_seconds=2
                 )
                 await release_task
@@ -637,7 +670,7 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
                 job = plugin._inspection_jobs[job_id]
                 await asyncio.wait_for(job.task, timeout=1)
 
-                denied = await plugin.hardware_inspection_result(
+                denied = await plugin.hardware_disk_inspection(
                     FakeEvent(), job_id=job_id
                 )
 
@@ -729,7 +762,7 @@ class OnlineHardwarePluginTests(unittest.IsolatedAsyncioTestCase):
                     - 1
                 )
 
-                expired = await plugin.hardware_inspection_result(
+                expired = await plugin.hardware_disk_inspection(
                     event, job_id=job_id
                 )
 
